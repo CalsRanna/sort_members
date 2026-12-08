@@ -10,6 +10,13 @@ import 'file_set.dart';
 /// Both are transient in a batch run, so retry briefly.
 const _retryableCodes = {'FILE_NOT_ANALYZED', 'CONTENT_MODIFIED'};
 
+/// How many `edit.sortMembers` requests are kept in flight at once.
+///
+/// The analysis server resolves several files concurrently, so asking for them
+/// in batches is several times faster than asking one at a time; the batch size
+/// only bounds how much work we queue up front.
+const _batchSize = 128;
+
 /// Returns the closest ancestor of [directory] that contains a
 /// `.dart_tool/package_config.json`, or [directory] itself if there is none.
 String findAnalysisRoot(String directory) {
@@ -61,7 +68,7 @@ Future<SortResult> sortMembers(
     );
   }
 
-  final changed = <String>[];
+  final pending = <String, List<SourceEdit>>{};
   final skipped = <String, String>{};
   try {
     try {
@@ -71,21 +78,54 @@ Future<SortResult> sortMembers(
         'Unable to use $root as an analysis root: ${error.message}',
       );
     }
-    for (final file in files) {
-      try {
-        final result = await _sortMembers(server, file);
-        final edits = result.edit.edits;
-        if (edits.isEmpty) continue;
-        changed.add(file);
-        if (write) await _applyEdits(file, edits);
-      } on RequestError catch (error) {
-        skipped[file] = '${error.code}: ${error.message}';
+
+    // Collect the edits first, then write. Writing only after every request has
+    // been answered keeps the server from seeing files change underneath the
+    // requests that are still queued, and keeps the writes in file order.
+    for (var start = 0; start < files.length; start += _batchSize) {
+      final end = start + _batchSize < files.length
+          ? start + _batchSize
+          : files.length;
+      final batch = files.sublist(start, end);
+      final results =
+          await Future.wait(batch.map((file) => _editsFor(server, file)));
+      for (var i = 0; i < batch.length; i++) {
+        final result = results[i];
+        final error = result.error;
+        if (error != null) {
+          skipped[batch[i]] = '${error.code}: ${error.message}';
+        } else if (result.edits.isNotEmpty) {
+          pending[batch[i]] = result.edits;
+        }
+      }
+    }
+
+    if (write) {
+      for (final entry in pending.entries) {
+        await _applyEdits(entry.key, entry.value);
       }
     }
   } finally {
     await _close(server);
   }
-  return SortResult(changedFiles: changed, skippedFiles: skipped);
+  return SortResult(
+    changedFiles: pending.keys.toList(),
+    skippedFiles: skipped,
+  );
+}
+
+/// Requests the edits for one file, turning a request failure into a value so
+/// that a batch can be awaited with [Future.wait].
+Future<({List<SourceEdit> edits, RequestError? error})> _editsFor(
+  AnalysisServer server,
+  String path,
+) async {
+  try {
+    final result = await _sortMembers(server, path);
+    return (edits: result.edit.edits, error: null);
+  } on RequestError catch (error) {
+    return (edits: const <SourceEdit>[], error: error);
+  }
 }
 
 /// SourceEdit offsets count UTF-16 code units, which matches Dart's String
@@ -106,9 +146,12 @@ Future<void> _applyEdits(String path, List<SourceEdit> edits) async {
 
 Future<void> _close(AnalysisServer server) async {
   try {
-    await server.server.shutdown().timeout(const Duration(seconds: 5));
+    // The server only answers `shutdown` once its analysis queue has drained,
+    // which can take seconds. Every edit we need is already in hand, so give it
+    // a moment to exit cleanly and kill it otherwise.
+    await server.server.shutdown().timeout(const Duration(milliseconds: 500));
   } catch (_) {
-    // The server may already be gone; killing it below is enough.
+    // The server may already be gone, or still busy; killing it below is enough.
   } finally {
     server.dispose();
   }

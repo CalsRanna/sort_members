@@ -57,6 +57,24 @@ void main() {
     );
   });
 
+  test('writes every file when there are more files than one batch', () async {
+    // More than the sorter's internal batch size, so the batching loop runs
+    // more than once and the write pass has to cover every batch.
+    final files = [
+      for (var i = 0; i < 130; i++)
+        write(
+          'lib/f$i.dart',
+          'class A$i {\n  void b() {}\n\n  void a() {}\n}\n',
+        ),
+    ];
+    final result = await sort();
+    expect(result.skippedFiles, isEmpty);
+    expect(result.changedFiles, [...files.map((file) => file.path)]..sort());
+    for (final file in files) {
+      expect(file.readAsStringSync(), contains('void a() {}\n\n  void b()'));
+    }
+  });
+
   test('does not write in check mode', () async {
     final file = write('sample.dart', _unsorted);
     final result = await sort(write: false);
