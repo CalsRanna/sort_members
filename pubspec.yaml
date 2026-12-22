@@ -2,7 +2,7 @@ name: sort_members
 description: >-
   Sorts Dart and Flutter class members using the Dart analysis server, the
   same operation as the "Sort Members" action in your IDE.
-version: 0.1.0
+version: 0.2.0
 repository: https://github.com/CalsRanna/sort_members
 
 environment:
